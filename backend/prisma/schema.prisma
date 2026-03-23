@@ -1,0 +1,35 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum CompatibilityMode {
+  BACKWARD
+  FORWARD
+  FULL
+  NONE
+}
+
+model Subject {
+  id                Int              @id @default(autoincrement())
+  name              String           @unique
+  compatibilityMode CompatibilityMode @default(BACKWARD)
+  createdAt         DateTime         @default(now())
+  versions          SchemaVersion[]
+}
+
+model SchemaVersion {
+  id               Int      @id @default(autoincrement())
+  subjectId        Int
+  subject          Subject  @relation(fields: [subjectId], references: [id])
+  version          Int
+  schemaDefinition Json
+  isDeprecated     Boolean  @default(false)
+  createdAt        DateTime @default(now())
+
+  @@unique([subjectId, version])
+}
