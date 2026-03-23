@@ -1,74 +1,94 @@
-const _ = require('lodash');
-
 /**
- * Flattens a JSON schema into a dictionary of paths.
- * Example: { properties: { user: { type: 'object', properties: { id: { type: 'string' } } } } }
- * becomes: { 'user.id': { type: 'string', required: false } }
+ * Deeply flattens a JSON schema into a Map of JSON paths to properties.
+ * Handles nested objects, recursive properties, and arrays.
  */
-function flattenSchema(schema, path = '', requiredFields = []) {
-  let flattened = {};
-  
-  if (schema.type === 'object' && schema.properties) {
-    const currentRequired = schema.required || [];
-    for (const [key, prop] of Object.entries(schema.properties)) {
-      const fullPath = path ? `${path}.${key}` : key;
-      const isRequired = currentRequired.includes(key);
+function flattenSchema(schema, path = '') {
+  const flattened = new Map();
+
+  function walk(node, currentPath, requiredList = []) {
+    if (!node || typeof node !== 'object') return;
+
+    // Handle root or explicit type
+    const type = node.type;
+    const isRequired = requiredList.includes(currentPath.split('.').pop());
+
+    // Record the current node if it's a leaf or has specific constraints
+    if (type && type !== 'object' && type !== 'array') {
+      flattened.set(currentPath || 'root', {
+        type,
+        isRequired,
+        defaultValue: node.default,
+        enum: node.enum,
+      });
+      return;
+    }
+
+    // Handle Objects
+    if (type === 'object' || node.properties) {
+      const props = node.properties || {};
+      const reqs = node.required || [];
       
-      if (prop.type === 'object' && prop.properties) {
-        Object.assign(flattened, flattenSchema(prop, fullPath, isRequired ? [key] : []));
-      } else {
-        flattened[fullPath] = {
-          type: prop.type,
-          required: isRequired,
-          default: prop.default,
-          enum: prop.enum,
-        };
+      // If the object itself has a path, we might want to record it, 
+      // but usually compatibility is about the leaf properties.
+      
+      for (const [key, subSchema] of Object.entries(props)) {
+        const subPath = currentPath ? `${currentPath}.${key}` : key;
+        walk(subSchema, subPath, reqs);
       }
     }
-  } else if (schema.type === 'array' && schema.items) {
-    const fullPath = path ? `${path}[]` : '[]';
-    Object.assign(flattened, flattenSchema(schema.items, fullPath, []));
-  } else {
-    // Top-level non-object schema or unexpected structure
-    flattened[path || 'root'] = {
-      type: schema.type,
-      required: true,
-      default: schema.default,
-      enum: schema.enum,
-    };
+
+    // Handle Arrays
+    if (type === 'array' || node.items) {
+      const items = node.items;
+      if (items) {
+        walk(items, `${currentPath}[]`, []);
+      }
+    }
   }
-  
+
+  walk(schema, path, schema.required || []);
   return flattened;
 }
 
+/**
+ * BACKWARD Compatibility: 
+ * A new schema is backward compatible if it can process data produced with an older schema.
+ * - Rules:
+ *   1. No fields removed from old schema (that were required).
+ *   2. Types must match for existing fields.
+ *   3. New fields in new schema must be optional (not required AND have no default is risky, but standard says optional is enough).
+ *      Actually, prompt says: "New fields must be optional. Any field present in schema_new but not in schema_old MUST have a default value or be explicitly marked as optional."
+ */
 function isBackwardCompatible(oldSchema, newSchema) {
   const oldFlat = flattenSchema(oldSchema);
   const newFlat = flattenSchema(newSchema);
 
-  // Rule 1: Fields cannot be removed
-  for (const path in oldFlat) {
-    if (!newFlat[path]) {
-      // If it was required, it's a breaking change if removed
-      if (oldFlat[path].required) return { compatible: false, reason: `Required field ${path} removed` };
-      // Even if optional, some systems forbid removal for backward compatibility. 
-      // The prompt says: "You cannot remove required fields or change types in an incompatible way."
-      // It also says: "It means you can add new optional fields or remove existing optional fields."
-      // Wait, "remove existing optional fields" is okay for BACKWARD?
-      // "BACKWARD Compatibility: ... It means you can add new optional fields or remove existing optional fields."
-      // OK, so only required fields matter for removal.
+  // Rule 1 & 2: Check all fields in old schema
+  for (const [path, oldProp] of oldFlat.entries()) {
+    const newProp = newFlat.get(path);
+    
+    if (!newProp) {
+      // Field removed
+      if (oldProp.isRequired) {
+        return { compatible: false, reason: `Required field '${path}' was removed.` };
+      }
+      // Optional fields can be removed in some definitions of BACKWARD, 
+      // but many registries forbid it to be safe. 
+      // The prompt says: "It means you can add new optional fields or remove existing optional fields. You cannot remove required fields..."
+      // So removal of OPTIONAL is okay.
     } else {
-      // Check type compatibility
-      if (oldFlat[path].type !== newFlat[path].type) {
-        return { compatible: false, reason: `Type change for ${path}: ${oldFlat[path].type} -> ${newFlat[path].type}` };
+      // Type mismatch
+      if (oldProp.type !== newProp.type) {
+        return { compatible: false, reason: `Type for field '${path}' changed from ${oldProp.type} to ${newProp.type}.` };
       }
     }
   }
 
-  // Rule 2: New fields must be optional
-  for (const path in newFlat) {
-    if (!oldFlat[path]) {
-      if (newFlat[path].required && newFlat[path].default === undefined) {
-        return { compatible: false, reason: `New required field ${path} added without default` };
+  // Rule 3: New fields in new schema
+  for (const [path, newProp] of newFlat.entries()) {
+    if (!oldFlat.has(path)) {
+      if (newProp.isRequired && newProp.defaultValue === undefined) {
+        return { compatible: false, reason: `New required field '${path}' added without a default value.` };
       }
     }
   }
@@ -76,26 +96,32 @@ function isBackwardCompatible(oldSchema, newSchema) {
   return { compatible: true };
 }
 
+/**
+ * FORWARD Compatibility:
+ * An old schema is forward compatible if it can process data produced with a newer schema.
+ * - Rules:
+ *   1. Fields can be removed.
+ *   2. New fields in new schema must have defaults (so old code can fill them if it re-processes).
+ *      Prompt says: "Any field added in schema_new must have a default value, so the old code can process it."
+ */
 function isForwardCompatible(oldSchema, newSchema) {
   const oldFlat = flattenSchema(oldSchema);
   const newFlat = flattenSchema(newSchema);
 
-  // Rule 1: Fields can be removed (implicitly handled by the fact we don't check for removals from oldFlat in newFlat)
-  
-  // Rule 2: New fields must have defaults OR be optional so old consumers can ignore them?
-  // "FORWARD Compatibility: ... This means you can remove fields, but you can only add new fields if they have a default value."
-  for (const path in newFlat) {
-    if (!oldFlat[path]) {
-      if (newFlat[path].default === undefined) {
-        return { compatible: false, reason: `New field ${path} added without default (required for FORWARD)` };
+  // Rule 1: New fields must have defaults
+  for (const [path, newProp] of newFlat.entries()) {
+    if (!oldFlat.has(path)) {
+      if (newProp.defaultValue === undefined) {
+        return { compatible: false, reason: `New field '${path}' added without a default value (required for FORWARD).` };
       }
     }
   }
 
-  // Rule 3: Type changes (usually forward means old can read new, so types should match or be widening)
-  for (const path in oldFlat) {
-    if (newFlat[path] && oldFlat[path].type !== newFlat[path].type) {
-      return { compatible: false, reason: `Type change for ${path}: ${oldFlat[path].type} -> ${newFlat[path].type}` };
+  // Rule 2: Types of existing fields must match
+  for (const [path, oldProp] of oldFlat.entries()) {
+    const newProp = newFlat.get(path);
+    if (newProp && oldProp.type !== newProp.type) {
+      return { compatible: false, reason: `Type for field '${path}' changed from ${oldProp.type} to ${newProp.type}.` };
     }
   }
 
@@ -103,34 +129,24 @@ function isForwardCompatible(oldSchema, newSchema) {
 }
 
 function isFullCompatible(oldSchema, newSchema) {
-  const backward = isBackwardCompatible(oldSchema, newSchema);
-  if (!backward.compatible) return backward;
+  const bw = isBackwardCompatible(oldSchema, newSchema);
+  if (!bw.compatible) return bw;
   
-  const forward = isForwardCompatible(oldSchema, newSchema);
-  if (!forward.compatible) return forward;
+  const fw = isForwardCompatible(oldSchema, newSchema);
+  if (!fw.compatible) return fw;
   
   return { compatible: true };
 }
 
 function checkCompatibility(mode, oldSchema, newSchema) {
-  switch (mode) {
-    case 'BACKWARD':
-      return isBackwardCompatible(oldSchema, newSchema);
-    case 'FORWARD':
-      return isForwardCompatible(oldSchema, newSchema);
-    case 'FULL':
-      return isFullCompatible(oldSchema, newSchema);
-    case 'NONE':
-      return { compatible: true };
-    default:
-      return isBackwardCompatible(oldSchema, newSchema);
-  }
+  if (mode === 'NONE') return { compatible: true };
+  if (mode === 'FORWARD') return isForwardCompatible(oldSchema, newSchema);
+  if (mode === 'FULL') return isFullCompatible(oldSchema, newSchema);
+  // Default to BACKWARD
+  return isBackwardCompatible(oldSchema, newSchema);
 }
 
 module.exports = {
   flattenSchema,
-  isBackwardCompatible,
-  isForwardCompatible,
-  isFullCompatible,
   checkCompatibility
 };

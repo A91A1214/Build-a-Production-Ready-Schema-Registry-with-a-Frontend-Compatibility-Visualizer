@@ -24,7 +24,7 @@ const validatePayload = async (req, res, next) => {
     
     if (!valid) {
       const errors = validate.errors.map(err => ({
-        field: err.instancePath || 'root',
+        field: err.instancePath.replace(/\//g, '.').substring(1) || 'root',
         message: err.message
       }));
       return res.status(400).json({ status: 'invalid', errors });
