@@ -11,7 +11,7 @@
   "license": "ISC",
   "type": "commonjs",
   "dependencies": {
-    "@prisma/client": "^7.5.0",
+    "@prisma/client": "^6.0.0",
     "ajv": "^8.18.0",
     "cors": "^2.8.6",
     "dotenv": "^17.3.1",
